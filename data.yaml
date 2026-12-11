@@ -1,10 +1,11 @@
 data:
   # Required. Initial planner prompt. Leave blank to use the default query.
-  user_initial_query: "i want to perform some clustering on this dataset, see how i can do it?"
+  user_initial_query: "Perform clustering on this dataset."
   # Declare your data source --> ["parquet", "api", "csv", "excel"]
   source_type: "api"
   # The api to request data from if using "api" data source
   api: "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2022-03.parquet"
+  # api: "https://huggingface.co/datasets/scikit-learn/churn-prediction/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet"
   # The local path to your file
   path: ""
   # Don't change these params, required to read data from csv files correctly
@@ -15,8 +16,18 @@ data:
     sheet_name: null
   # Define the schema of what your data should or should not have 
   schema:
-    target_column: ["airport_fee"]
-    drop_columns: ["tpep_pickup_datetime", "tpep_dropoff_datetime", "store_and_fwd_flag"]
+    target_column: []
+    drop_columns: []
     categorical_features: []
     numerical_features: []
     test_split: 0.2
+  # Used by `python main.py` for baseline parallel execution and LangGraph hyperparameter tuning.
+  agent:
+    max_iterations: 3
+    max_models: 6
+    batch_size: 3
+    min_delta: 0.05
+    require_approval: true
+    parallel_workers: 2
+    max_fit_rows: 1000000
+    silhouette_sample: 10000

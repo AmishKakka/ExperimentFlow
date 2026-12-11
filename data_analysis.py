@@ -4,16 +4,33 @@ from pydantic import BaseModel, Field
 from google import genai
 from dotenv import load_dotenv
 
+from token_usage import DEFAULT_MODEL, extract_genai_usage, merge_usage
+
 load_dotenv()
 
 
-def _get_genai_client() -> genai.Client:
-    api_key = os.getenv("API_Key") or os.getenv("GEMINI_API_KEY")
+def get_api_key() -> str:
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("API_Key") or os.getenv("GOOGLE_API_KEY")
     if not api_key:
         raise ValueError(
-            "API key not found. Please set 'API_Key' or 'GEMINI_API_KEY' in your environment or in a .env file."
+            "API key not found. Please set 'GEMINI_API_KEY', 'API_Key', or 'GOOGLE_API_KEY' in your environment or .env file."
         )
-    return genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+    return api_key
+
+
+def _get_genai_client() -> genai.Client:
+    return genai.Client(api_key=get_api_key(), http_options={"api_version": "v1beta"})
+
+
+def _strip_code_fences(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```json"):
+        cleaned = cleaned[7:]
+    elif cleaned.startswith("```"):
+        cleaned = cleaned[3:]
+    if cleaned.endswith("```"):
+        cleaned = cleaned[:-3]
+    return cleaned.strip()
 
 
 class Transformation(BaseModel):
@@ -136,31 +153,52 @@ class Analysis(BaseModel):
     )
 
 
-def get_analysis(df_head, schema, user_query: str) -> InitialAnalysis:
+def get_analysis(
+    df_head,
+    schema,
+    user_query: str,
+    column_profile: Optional[str] = None,
+    usage_out: Optional[Dict[str, Any]] = None,
+) -> InitialAnalysis:
     """
-    Step 1: Analyzes the dataset schema, sample rows, and initial user query.
+    Step 1: Analyzes the dataset schema, sample rows, column statistics, and initial user query.
     Returns what the LLM thinks we can achieve on the dataset.
     """
     client = _get_genai_client()
 
     sample_rows = df_head.to_dicts() if hasattr(df_head, "to_dicts") else str(df_head)
     schema_str = str(schema)
+    profile_block = ""
+    if column_profile:
+        profile_block = (
+            "COLUMN STATISTICS from polars DataFrame.describe(), plus n_unique. "
+            "hint=identifier means n_unique equals the row count. "
+            "hint=low_cardinality means at most 12 distinct values. "
+            "hint=mostly_missing means at least 40% nulls.\n"
+            f"{column_profile}\n\n"
+        )
 
     prompt = (
         "You are a lead machine learning engineer and data scientist. "
-        "Analyze the following dataset sample and schema against the user's initial training/output goal.\n\n"
+        "Analyze the following dataset sample, schema, and column statistics against the user's goal.\n\n"
         f"USER GOAL / QUERY: \"{user_query}\"\n\n"
         f"DATASET SCHEMA: {schema_str}\n"
+        f"{profile_block}"
         f"DATASET SAMPLE (first rows): {sample_rows}\n\n"
-        "Explain what we can do with this dataset. Evaluate potential target variables, "
-        "determine the most viable ML task (regression, classification, clustering), "
-        "propose candidate target columns, and suggest preliminary preprocessing steps "
-        "using standard scikit-learn transformers ('SimpleImputer', 'StandardScaler', "
-        "'MinMaxScaler', 'RobustScaler', 'OneHotEncoder', 'OrdinalEncoder')."
+        "Use the column statistics to decide what this dataset can support before you recommend a task. "
+        "Do not use an identifier as a feature or a target. "
+        "Prefer a low-cardinality column as a classification target only when the user asked to classify. "
+        "A numeric column with a wide mean-to-median gap can be a regression target when the user asked to predict it. "
+        "Columns with many nulls need imputation. "
+        "Evaluate potential target variables, determine the most viable ML task "
+        "(regression, classification, clustering), propose candidate target columns, "
+        "and suggest preliminary preprocessing steps using standard scikit-learn transformers "
+        "('SimpleImputer', 'StandardScaler', 'MinMaxScaler', 'RobustScaler', "
+        "'OneHotEncoder', 'OrdinalEncoder')."
     )
 
     response = client.models.generate_content(
-        model="gemini-3.8-flash",
+        model=DEFAULT_MODEL,
         contents=prompt,
         config={
             "response_mime_type": "application/json",
@@ -169,16 +207,10 @@ def get_analysis(df_head, schema, user_query: str) -> InitialAnalysis:
     )
     if not response.text:
         raise ValueError("Received empty response from Gemini.")
+    if usage_out is not None:
+        usage_out.update(merge_usage(usage_out, extract_genai_usage(response, model=DEFAULT_MODEL)))
 
-    cleaned_text = response.text.strip()
-    if cleaned_text.startswith("```json"):
-        cleaned_text = cleaned_text[7:]
-    if cleaned_text.startswith("```"):
-        cleaned_text = cleaned_text[3:]
-    if cleaned_text.endswith("```"):
-        cleaned_text = cleaned_text[:-3]
-    initial_analysis = InitialAnalysis.model_validate_json(cleaned_text.strip())
-    return initial_analysis
+    return InitialAnalysis.model_validate_json(_strip_code_fences(response.text))
 
 
 def get_concrete_plan(
@@ -186,7 +218,9 @@ def get_concrete_plan(
     schema,
     initial_query: str,
     final_query: str,
-    initial_analysis: Optional[InitialAnalysis] = None
+    initial_analysis: Optional[InitialAnalysis] = None,
+    column_profile: Optional[str] = None,
+    usage_out: Optional[Dict[str, Any]] = None,
 ) -> Analysis:
     """
     Step 2: Synthesize the initial understanding and the user's final query
@@ -197,13 +231,17 @@ def get_concrete_plan(
     sample_rows = df_head.to_dicts() if hasattr(df_head, "to_dicts") else str(df_head)
     schema_str = str(schema)
     initial_context = initial_analysis.model_dump_json() if initial_analysis else "None"
+    profile_block = f"COLUMN STATISTICS:\n{column_profile}\n" if column_profile else ""
 
     prompt = f"""You are a lead machine learning engineer. Produce a finalized, concrete, production-ready ML plan.
     INITIAL USER QUERY: "{initial_query}"
     USER'S FINAL REFINEMENT / CONCRETE PREFERENCES: "{final_query}"
     INITIAL ASSESSMENT CONTEXT: {initial_context}
     DATASET SCHEMA: {schema_str}
+    {profile_block}
     DATASET SAMPLE (first rows): {sample_rows}
+
+    Use the column statistics when you choose the target, which columns are categorical, and which need imputation.
 
     CRITICAL RULES FOR TRANSFORMATIONS:
     1. Use ONLY standard scikit-learn transformers from this list:
@@ -217,7 +255,7 @@ def get_concrete_plan(
     - clustering: ['KMeans', 'DBSCAN', 'AgglomerativeClustering']
     """
     response = client.models.generate_content(
-        model="gemini-3.8-flash",
+        model=DEFAULT_MODEL,
         contents=prompt,
         config={
             "response_mime_type": "application/json",
@@ -227,13 +265,7 @@ def get_concrete_plan(
 
     if not response.text:
         raise ValueError("Received empty or null response from Gemini API.")
+    if usage_out is not None:
+        usage_out.update(merge_usage(usage_out, extract_genai_usage(response, model=DEFAULT_MODEL)))
 
-    cleaned_text = response.text.strip()
-    if cleaned_text.startswith("```json"):
-        cleaned_text = cleaned_text[7:]
-    if cleaned_text.startswith("```"):
-        cleaned_text = cleaned_text[3:]
-    if cleaned_text.endswith("```"):
-        cleaned_text = cleaned_text[:-3]
-    concrete_plan = Analysis.model_validate_json(cleaned_text.strip())
-    return concrete_plan
+    return Analysis.model_validate_json(_strip_code_fences(response.text))

@@ -1,10 +1,14 @@
 numpy
 polars
 scikit-learn
-torch
-opencv-python
 PyYAML
+requests
 google-genai
 pydantic
 python-dotenv
 mlflow
+langgraph
+langchain
+langchain-google-genai
+langgraph-checkpoint-sqlite
+modal

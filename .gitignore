@@ -7,3 +7,5 @@ temp_data.parquet
 venv/
 .DS_Store
 mlruns/
+agent_state/
+mlflow.db

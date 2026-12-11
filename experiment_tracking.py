@@ -2,25 +2,12 @@ import inspect
 import json
 import os
 import tempfile
-import threading
-import time
 from pathlib import Path
 import mlflow
 import numpy as np
 
-# These estimators print tree, iteration, or optimizer progress when verbose is set.
-_VERBOSE_PROGRESS_MODELS = {
-    "RandomForestRegressor",
-    "RandomForestClassifier",
-    "GradientBoostingRegressor",
-    "GradientBoostingClassifier",
-    "SVC",
-    "SVR",
-    "KMeans",
-}
 
-
-def configure_mlflow(tracking_dir="mlruns", experiment_name="mlops_pipeline"):
+def configure_mlflow(tracking_dir="mlruns", experiment_name="mlops_pipeline", quiet=False):
     """Point MLflow at a local SQLite store and open the project experiment.
     MLflow's run metadata lives in mlflow.db and model artifacts live under artifacts/.
     """
@@ -38,6 +25,8 @@ def configure_mlflow(tracking_dir="mlruns", experiment_name="mlops_pipeline"):
             artifact_location=artifact_root.as_uri(),
         )
     experiment = mlflow.set_experiment(experiment_name)
+    if quiet:
+        return
     name = getattr(experiment, "name", experiment_name)
     print("\n" + "-" * 65)
     print("MLflow")
@@ -46,60 +35,7 @@ def configure_mlflow(tracking_dir="mlruns", experiment_name="mlops_pipeline"):
     print(f"Tracking   : {tracking_uri}")
     print(f"Artifacts  : {artifact_root}")
     print("-" * 65)
-    return tracking_uri
 
-
-def apply_live_verbosity(model_name, model_cls, hyperparameters):
-    """Turn on estimator progress logs without overriding a planned verbose value."""
-    params = dict(hyperparameters or {})
-    if model_name not in _VERBOSE_PROGRESS_MODELS or "verbose" in params:
-        return params
-    try:
-        signature = inspect.signature(model_cls.__init__)
-    except (TypeError, ValueError):
-        return params
-    verbose_param = signature.parameters.get("verbose")
-    if verbose_param is None:
-        return params
-    params["verbose"] = True if isinstance(verbose_param.default, bool) else 1
-    return params
-
-
-def run_with_live_progress(label, action):
-    """Run action and print a flushed elapsed-time line until it returns."""
-    stop = threading.Event()
-    start = time.perf_counter()
-    print(f"\n  ▶ Training {label}", flush=True)
-    print(f"    [progress] {label} | elapsed   0.0s | status=fitting", flush=True)
-
-    def heartbeat():
-        while not stop.wait(5.0):
-            elapsed = time.perf_counter() - start
-            print(
-                f"    [progress] {label} | elapsed {elapsed:6.1f}s | status=fitting",
-                flush=True,
-            )
-    worker = threading.Thread(target=heartbeat, daemon=True)
-    worker.start()
-    try:
-        result = action()
-    except Exception:
-        stop.set()
-        worker.join()
-        elapsed = time.perf_counter() - start
-        print(
-            f"    [progress] {label} | elapsed {elapsed:6.1f}s | status=failed",
-            flush=True,
-        )
-        raise
-    stop.set()
-    worker.join()
-    elapsed = time.perf_counter() - start
-    print(
-        f"    [progress] {label} | elapsed {elapsed:6.1f}s | status=complete",
-        flush=True,
-    )
-    return result, elapsed
 
 def _param_value(value):
     if isinstance(value, bool):
@@ -142,19 +78,6 @@ def _input_example(frame):
     except Exception:
         return None
 
-def _silence_training_verbose(model):
-    """Drop the progress flag before the fitted model is saved."""
-    current = getattr(model, "verbose", None)
-    if current in (None, 0, False):
-        return
-    restored = False if isinstance(current, bool) else 0
-    try:
-        model.set_params(verbose=restored)
-    except Exception:
-        try:
-            model.verbose = restored
-        except Exception:
-            return
 
 def _skops_trusted_types(model):
     """
@@ -195,14 +118,17 @@ def _log_sklearn_model(model, input_example):
         if trusted:
             base["skops_trusted_types"] = trusted
 
+    can_predict = callable(getattr(model, "predict", None))
+    effective_example = input_example if can_predict else None
+
     attempts = []
-    if input_example is not None and "input_example" in signature.parameters:
-        attempts.append({**base, "input_example": input_example})
+    if effective_example is not None and "input_example" in signature.parameters:
+        attempts.append({**base, "input_example": effective_example})
     attempts.append(dict(base))
     if "serialization_format" in signature.parameters:
         fallback = {"serialization_format": "cloudpickle"}
-        if input_example is not None and "input_example" in signature.parameters:
-            fallback["input_example"] = input_example
+        if effective_example is not None and "input_example" in signature.parameters:
+            fallback["input_example"] = effective_example
         attempts.append(fallback)
 
     last_error = None
@@ -228,25 +154,21 @@ def _log_sklearn_model(model, input_example):
 def execute_model(
     *,
     model_name,
-    model_cls,
     hyperparameters,
     shared_config,
-    fit_and_score,
     format_success,
+    prepared_fit,
     input_frame=None,
+    extra_tags=None,
+    extra_params=None,
 ):
-    """
-    Fit one candidate, print live progress, and on success log the run,
-    its configuration, metrics, and the fitted model.
-    """
+    """Log one Modal-fitted candidate to the local MLflow SQLite store."""
     planned = dict(hyperparameters or {})
-    runtime_params = apply_live_verbosity(model_name, model_cls, planned)
     task_type = shared_config.get("task_type") or "model"
     target_column = shared_config.get("target_column")
     run_config = {
         "model_name": model_name,
         "hyperparameters": planned,
-        "training_verbose": runtime_params.get("verbose"),
         "user_initial_query": shared_config.get("user_initial_query"),
         "user_final_query": shared_config.get("user_final_query"),
         "task_type": task_type,
@@ -266,28 +188,32 @@ def execute_model(
         "user_initial_query": _param_value(shared_config.get("user_initial_query")),
     }
     logged_params.update(_flatten_params(planned, prefix="hp."))
+    for key, value in dict(extra_params or {}).items():
+        logged_params[str(key).replace("/", "_")[:250]] = _param_value(value)
+    tags = {
+        "task_type": str(task_type),
+        "model_name": model_name,
+        "target_column": logged_params["target_column"],
+    }
+    for key, value in dict(extra_tags or {}).items():
+        tags[str(key)] = str(value)
 
     print(f"    hyperparameters: {planned}", flush=True)
     try:
         with mlflow.start_run(run_name=f"{task_type}-{model_name}") as run:
             mlflow.log_params(logged_params)
-            mlflow.set_tags(
-                {
-                    "task_type": str(task_type),
-                    "model_name": model_name,
-                    "target_column": logged_params["target_column"],
-                }
-            )
+            mlflow.set_tags(tags)
             mlflow.log_dict(_json_ready(run_config), "config/run_config.json")
 
-            model = model_cls(**runtime_params)
-            metrics, elapsed = run_with_live_progress(
-                model_name,
-                lambda: fit_and_score(model),
+            model = prepared_fit["model"]
+            metrics = dict(prepared_fit["metrics"])
+            elapsed = prepared_fit["elapsed"]
+            where = prepared_fit.get("resource") or "modal"
+            print(
+                f"    [progress] {model_name} | elapsed {float(elapsed):6.1f}s | "
+                f"status=complete | modal={where}",
+                flush=True,
             )
-            if "verbose" not in planned:
-                _silence_training_verbose(model)
-            metrics = dict(metrics)
             metrics["fit_seconds"] = round(float(elapsed), 4)
             numeric_metrics = {
                 key: float(value)
@@ -298,7 +224,10 @@ def execute_model(
             _log_sklearn_model(model, _input_example(input_frame))
             print(format_success(metrics), flush=True)
             print(f"     MLflow run {run.info.run_id} | model and config saved", flush=True)
-            return run.info.run_id
+            return {
+                "run_id": run.info.run_id,
+                "metrics": numeric_metrics,
+            }
     except Exception as exc:
-        print(f"  ❌ Error training {model_name}: {exc}", flush=True)
+        print(f"  ❌ Error logging {model_name}: {exc}", flush=True)
         return None

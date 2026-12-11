@@ -54,11 +54,31 @@ GEMINI_API_KEY="your_api_key_here"
 
 ### 3. Run
 
-Set `data.user_initial_query` in `data.yaml`, along with the data source. Leave the query blank to use the default analysis prompt. Then run:
+Set `data.user_initial_query` in `data.yaml`, along with the data source. Leave the query blank to use the default analysis prompt. Connect Modal once with `modal setup`. Then run:
 ```bash
 python main.py
 ```
 
+Model fitting runs on Modal, not on this machine. Linear models, logistic regression, KMeans, DBSCAN, and KNN use a 2-CPU container. Random forests, gradient boosting, SVC, SVR, and agglomerative clustering use one T4. scikit-learn computes on CPU either way. The T4 container is the larger machine for the slow fits, and it shuts down after the call. At most two CPU containers and one T4 run at once, and each fit stops after 15 minutes. Metrics and the fitted model are still written to the local MLflow store.
+
+## Hyperparameter tuning loop
+
+`python main.py` is the single entrypoint. After profiling the full dataset (`DataFrame.describe()` plus `n_unique` and column hints), generating and validating the plan, and running all baseline candidate models in parallel on Modal with live CLI updates, it selects the **top 2 performers** from the baseline and enters a LangGraph hyperparameter tuning loop.
+
+In each tuning iteration, a LangChain agent (`langchain.agents.create_agent`) reads the column profile and past MLflow runs and proposes new hyperparameter configurations for the top 2 models only. Preprocessing stays the one the validator already fixed, and configs that are finished, failed, or still running are not launched again. The loop keeps tuning until a batch beats the baseline by `min_delta` or hits `max_iterations` / `max_models`.
+
+The loop checkpoints to `agent_state/checkpoints.sqlite`. When `require_approval` is `true`, `main.py` prompts interactively (`y/n/q`) before launching a tuning batch, and also supports resuming a paused checkpoint from the CLI:
+
+```bash
+python main.py
+python main.py --approve
+python main.py --reject
+python main.py --status
+python main.py --fresh
+```
+
+`data.agent` in `data.yaml` sets `max_iterations`, `max_models`, `batch_size`, `min_delta`, `require_approval`, `parallel_workers`, `max_fit_rows` (default 100000), and `silhouette_sample` (default 10000). Column statistics always use the full frame. Each Modal result streams back live to the CLI and is logged sequentially to the local SQLite MLflow store.
+
 ## Pointers
-1. You can only use a single dataset ata time.
+1. You can only use a single dataset at a time.
 2. Will add nice UI to better manage the flow.
