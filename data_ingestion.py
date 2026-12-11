@@ -1,6 +1,5 @@
 import yaml
 import requests
-from pprint import pprint
 import polars as pl
 
 DEFAULT_USER_INITIAL_QUERY = "Analyze the dataset, find suitable targets, and recommend the best ML task."
@@ -13,7 +12,8 @@ def resolve_user_initial_query(data_config):
     return raw.strip()
 
 def load_yaml_file(filepath: str):
-    config = yaml.safe_load(open(filepath))
+    with open(filepath) as f:
+        config = yaml.safe_load(f)
     data_config = config['data']
     schema = data_config['schema']
     
@@ -41,8 +41,3 @@ def get_data_info(df):
     print("Columns: ", df.columns)
     print("\nColumn dtype: ", df.schema.values())
     return df.schema
-    
-# ------------------------------------------------------------------- #
-if __name__ == "__main__":
-    df, schema, _data_config = load_yaml_file(filepath="data.yaml")
-    get_data_info(df)

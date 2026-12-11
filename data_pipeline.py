@@ -1,28 +1,15 @@
 from collections import defaultdict
-from typing import List, Dict, Any, Optional, Tuple, Literal, cast
+from typing import List, Any, Optional, Tuple, Literal, cast
 import polars as pl
 import numpy as np
-import pandas as pd
 from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer
-from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import (
-    StandardScaler,
-    MinMaxScaler,
-    RobustScaler,
-    OneHotEncoder,
-    OrdinalEncoder,
+from validator import (
+    SUPPORTED_TRANSFORMERS,
+    ValidationReport,
+    coerce_numeric_string_columns,
+    validate_and_fix_plan,
 )
-from validator import validate_and_fix_plan, ValidationReport
-
-SKLEARN_TRANSFORMER_REGISTRY = {
-    "SimpleImputer": SimpleImputer,
-    "StandardScaler": StandardScaler,
-    "MinMaxScaler": MinMaxScaler,
-    "RobustScaler": RobustScaler,
-    "OneHotEncoder": OneHotEncoder,
-    "OrdinalEncoder": OrdinalEncoder,
-}
 
 
 def build_sklearn_column_transformer(
@@ -41,7 +28,7 @@ def build_sklearn_column_transformer(
     for transform in transformations:
         t_name = transform.transformer
         params = dict(transform.parameters) if transform.parameters else {}
-        transformer_cls = SKLEARN_TRANSFORMER_REGISTRY.get(t_name)
+        transformer_cls = SUPPORTED_TRANSFORMERS.get(t_name)
         if not transformer_cls:
             raise ValueError(f"Unsupported transformer '{t_name}'.")
 
@@ -116,6 +103,9 @@ def transformation_pipeline(
         if target_col_name in feature_df.columns:
             target_series = feature_df[target_col_name]
             feature_df = feature_df.drop(target_col_name)
+
+    if report.coerced_numeric_columns:
+        feature_df = coerce_numeric_string_columns(feature_df, report.coerced_numeric_columns)
 
     print("Building Scikit-Learn ColumnTransformer...")
     preprocessor = build_sklearn_column_transformer(

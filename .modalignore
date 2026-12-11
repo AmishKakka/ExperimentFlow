@@ -1,0 +1,8 @@
+venv/
+.venv/
+mlruns/
+agent_state/
+temp_data.parquet
+*.parquet
+__pycache__/
+.DS_Store

@@ -36,6 +36,7 @@ class ValidationReport:
     corrections: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     info: List[str] = field(default_factory=list)
+    coerced_numeric_columns: List[str] = field(default_factory=list)
 
     def log_correction(self, msg: str):
         self.corrections.append(f"[Validator Correction] {msg}")
@@ -68,6 +69,48 @@ def _filter_valid_params(transformer_cls, params: Dict[str, Any]) -> Dict[str, A
     """Filter parameters dictionary so only valid constructor args are preserved."""
     valid_args = set(inspect.signature(transformer_cls.__init__).parameters.keys()) - {'self'}
     return {k: v for k, v in params.items() if k in valid_args}
+
+
+def _detect_numeric_string_columns(
+    df: pl.DataFrame,
+    excluded_cols: Set[str],
+    min_numeric_ratio: float = 0.8,
+) -> List[Tuple[str, int]]:
+    """Find string columns whose non-blank values are predominantly numeric.
+
+    Returns ``(column_name, coerced_null_count)`` pairs where
+    ``coerced_null_count`` is the number of non-null string entries (such as
+    whitespace ``' '`` or ``'N/A'``) that become null when cast to Float64.
+    """
+    detected: List[Tuple[str, int]] = []
+    for col, dtype in df.schema.items():
+        if col in excluded_cols or dtype not in {pl.String, pl.Utf8}:
+            continue
+        series = df[col]
+        stripped = series.str.strip_chars()
+        non_blank = stripped.filter(stripped.is_not_null() & (stripped != ""))
+        if non_blank.len() == 0:
+            continue
+        parsed_non_blank = non_blank.cast(pl.Float64, strict=False)
+        valid_numeric = non_blank.len() - parsed_non_blank.null_count()
+        if valid_numeric / non_blank.len() >= min_numeric_ratio:
+            full_parsed = stripped.replace("", None).cast(pl.Float64, strict=False)
+            newly_null = int(full_parsed.null_count() - series.null_count())
+            detected.append((col, max(0, newly_null)))
+    return detected
+
+
+def coerce_numeric_string_columns(df: pl.DataFrame, columns: List[str]) -> pl.DataFrame:
+    """Cast numeric-valued string columns to Float64, turning blank/garbage strings into nulls."""
+    targets = [c for c in columns if c in df.columns]
+    if not targets:
+        return df
+    return df.with_columns(
+        [
+            pl.col(c).str.strip_chars().replace("", None).cast(pl.Float64, strict=False).alias(c)
+            for c in targets
+        ]
+    )
 
 
 def validate_and_fix_plan(
@@ -113,6 +156,18 @@ def validate_and_fix_plan(
         excluded_cols.update(drop_columns)
         report.log_info(f"Configured drop columns excluded from feature transforms: {drop_columns}")
 
+    # 0. Coerce numeric-valued string columns (e.g., 'TotalCharges' with ' ' blanks) to Float64
+    dirty_numeric = _detect_numeric_string_columns(df, excluded_cols)
+    if dirty_numeric:
+        dirty_cols = [col for col, _ in dirty_numeric]
+        df = coerce_numeric_string_columns(df, dirty_cols)
+        report.coerced_numeric_columns.extend(dirty_cols)
+        for col, newly_null in dirty_numeric:
+            report.log_correction(
+                f"Coerced numeric-valued string column '{col}' to Float64 "
+                f"({newly_null} non-numeric/blank value(s) converted to null for imputation)."
+            )
+
     # Inspect schema types
     numeric_cols = {col for col, dtype in df.schema.items() if dtype in NUMERIC_POLARS_TYPES}
     categorical_cols = {col for col, dtype in df.schema.items() if dtype in CATEGORICAL_POLARS_TYPES}
@@ -121,6 +176,7 @@ def validate_and_fix_plan(
     raw_transformations = getattr(analysis, "transformations", [])
     valid_transformations = []
     columns_with_imputer: Set[str] = set()
+    columns_with_encoder: Set[str] = set()
 
     for transform in raw_transformations:
         t_name = transform.transformer
@@ -180,6 +236,7 @@ def validate_and_fix_plan(
                 else:
                     type_checked_cols.append(c)
             valid_cols = type_checked_cols
+            columns_with_encoder.update(valid_cols)
 
         elif t_name == "SimpleImputer":
             # Check strategy compatibility
@@ -272,6 +329,26 @@ def validate_and_fix_plan(
                     parameters={"strategy": "most_frequent"}
                 )
             )
+
+    # 7. Auto-encode any remaining unencoded string columns so raw strings never reach sklearn estimators
+    unencoded_strings = [
+        col for col, dtype in df.schema.items()
+        if col not in excluded_cols
+        and dtype in {pl.String, pl.Utf8}
+        and col not in columns_with_encoder
+    ]
+    TransformationCls = type(raw_transformations[0]) if raw_transformations else None
+    if unencoded_strings and TransformationCls:
+        report.log_correction(
+            f"Auto-added OrdinalEncoder for unencoded string columns: {unencoded_strings}"
+        )
+        valid_transformations.append(
+            TransformationCls(
+                columns=unencoded_strings,
+                transformer="OrdinalEncoder",
+                parameters={"handle_unknown": "use_encoded_value", "unknown_value": -1},
+            )
+        )
 
     analysis.transformations = valid_transformations
     report.is_valid = len(valid_transformations) > 0
